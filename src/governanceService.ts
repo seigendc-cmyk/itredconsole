@@ -1,10 +1,11 @@
 import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import {
-  AccessCodeCredential, Actor, AuditEvent, IdentityLink, PERMISSIONS, Role, Scope,
-  StaffGovernanceView, StaffProfile, VendorMembership,
+  AccessCodeCredential, Actor, ApplicationInstance, AuditEvent, IdentityLink, PERMISSIONS,
+  POS_APPLICATION_ID, POS_APPLICATION_INSTANCE_SCHEMA_VERSION, Role, Scope, StaffGovernanceView,
+  StaffProfile, VendorMembership,
 } from './domain.js';
 import { GovernanceError, requirePermission } from './errors.js';
-import { MemoryGovernanceStore } from './store.js';
+import { GovernanceStore } from './store.js';
 
 const now = () => new Date().toISOString();
 function deriveCode(code: string, salt: Buffer, keyLength: number, options: { N: number; r: number; p: number }): Promise<Buffer> {
@@ -17,7 +18,7 @@ function deriveCode(code: string, salt: Buffer, keyLength: number, options: { N:
 }
 
 export class GovernanceService {
-  constructor(private readonly store: MemoryGovernanceStore) {}
+  constructor(private readonly store: GovernanceStore) {}
 
   private audit(actor: Actor, action: string, entityType: string, entityId: string, outcome: AuditEvent['outcome'], reasonCode?: string) {
     const timestamp = now();
@@ -26,6 +27,159 @@ export class GovernanceService {
       actorStaffId: actor.staffId, action, entityType, entityId, outcome,
       ...(reasonCode ? { reasonCode } : {}), occurredAt: timestamp, recordedAt: timestamp,
     });
+  }
+
+  private requireApplicationInstancePermission(
+    actor: Actor, permission: string, deniedAction: string, entityId: string,
+  ): void {
+    try {
+      requirePermission(actor.permissions, permission);
+    } catch (error) {
+      this.audit(actor, deniedAction, 'application_instance', entityId, 'DENIED', 'permission_denied');
+      throw error;
+    }
+  }
+
+  private denyApplicationInstance(
+    actor: Actor, action: string, entityId: string, error: GovernanceError,
+  ): never {
+    this.audit(actor, action, 'application_instance', entityId, 'DENIED', error.code);
+    throw error;
+  }
+
+  registerApplicationInstance(
+    actor: Actor,
+    input: {
+      applicationId: string;
+      instanceName: string;
+      deviceId: string;
+      branchId?: string;
+      terminalId?: string;
+      schemaVersion: number;
+      appVersion: string;
+    },
+  ): ApplicationInstance {
+    const auditEntityId = input.deviceId?.trim() || input.applicationId || 'unknown';
+    this.requireApplicationInstancePermission(
+      actor, PERMISSIONS.APPLICATION_INSTANCE_WRITE, 'APPLICATION_INSTANCE_REGISTRATION_DENIED', auditEntityId,
+    );
+    const applicationId = input.applicationId.trim();
+    const instanceName = input.instanceName.trim();
+    const deviceId = input.deviceId.trim();
+    const appVersion = input.appVersion.trim();
+    if (applicationId !== POS_APPLICATION_ID) {
+      return this.denyApplicationInstance(
+        actor, 'APPLICATION_INSTANCE_REGISTRATION_DENIED', auditEntityId,
+        new GovernanceError('application_id_unsupported', 'Application identifier is not approved.'),
+      );
+    }
+    if (!deviceId || !instanceName || !appVersion) {
+      return this.denyApplicationInstance(
+        actor, 'APPLICATION_INSTANCE_REGISTRATION_DENIED', auditEntityId,
+        new GovernanceError('validation_failed', 'Device ID, instance name and application version are required.'),
+      );
+    }
+    if (input.schemaVersion !== POS_APPLICATION_INSTANCE_SCHEMA_VERSION) {
+      return this.denyApplicationInstance(
+        actor, 'APPLICATION_INSTANCE_REGISTRATION_DENIED', auditEntityId,
+        new GovernanceError('schema_version_unsupported', 'Application-instance schema version is not supported.', 409),
+      );
+    }
+    const existing = this.store.findApplicationInstanceByDevice(actor, applicationId, deviceId);
+    if (existing && existing.status !== 'RETIRED') {
+      const branchId = input.branchId?.trim() || undefined;
+      const terminalId = input.terminalId?.trim() || undefined;
+      const materiallyChanged = existing.instanceName !== instanceName
+        || existing.appVersion !== appVersion
+        || existing.branchId !== branchId
+        || existing.terminalId !== terminalId;
+      if (!materiallyChanged) return existing;
+      const updated: ApplicationInstance = { ...existing, instanceName, appVersion, updatedAt: now() };
+      if (branchId) updated.branchId = branchId;
+      else delete updated.branchId;
+      if (terminalId) updated.terminalId = terminalId;
+      else delete updated.terminalId;
+      this.store.saveApplicationInstance(updated);
+      this.audit(actor, 'APPLICATION_INSTANCE_REGISTERED', 'application_instance', updated.id, 'SUCCESS');
+      return updated;
+    }
+    const timestamp = now();
+    const instance: ApplicationInstance = {
+      id: randomUUID(), tenantId: actor.tenantId, vendorId: actor.vendorId,
+      applicationId, applicationType: 'POS', instanceName, deviceId,
+      ...(input.branchId?.trim() ? { branchId: input.branchId.trim() } : {}),
+      ...(input.terminalId?.trim() ? { terminalId: input.terminalId.trim() } : {}),
+      schemaVersion: input.schemaVersion, appVersion, platformStatus: 'ACTIVE', status: 'REGISTERED',
+      registeredAt: timestamp, updatedAt: timestamp,
+    };
+    this.store.saveApplicationInstance(instance);
+    this.audit(actor, 'APPLICATION_INSTANCE_REGISTERED', 'application_instance', instance.id, 'SUCCESS');
+    return instance;
+  }
+
+  heartbeatApplicationInstance(
+    actor: Actor,
+    instanceId: string,
+    input: {
+      appVersion: string;
+      schemaVersion: number;
+      status: 'ONLINE' | 'DEGRADED';
+      configurationVersion?: string;
+      entitlementVersion?: string;
+      lastSuccessfulSyncAt?: string;
+    },
+  ): ApplicationInstance {
+    this.requireApplicationInstancePermission(
+      actor, PERMISSIONS.APPLICATION_INSTANCE_WRITE, 'APPLICATION_INSTANCE_HEARTBEAT_DENIED', instanceId,
+    );
+    const existing = this.store.getApplicationInstance(actor, instanceId);
+    if (!existing) {
+      return this.denyApplicationInstance(
+        actor, 'APPLICATION_INSTANCE_HEARTBEAT_DENIED', instanceId,
+        new GovernanceError('application_instance_not_found', 'Application instance not found.', 404),
+      );
+    }
+    if (existing.status === 'RETIRED') {
+      return this.denyApplicationInstance(
+        actor, 'APPLICATION_INSTANCE_HEARTBEAT_DENIED', instanceId,
+        new GovernanceError('application_instance_retired', 'Retired application instances cannot send heartbeats.', 409),
+      );
+    }
+    if (input.schemaVersion !== POS_APPLICATION_INSTANCE_SCHEMA_VERSION) {
+      return this.denyApplicationInstance(
+        actor, 'APPLICATION_INSTANCE_HEARTBEAT_DENIED', instanceId,
+        new GovernanceError('schema_version_unsupported', 'Application-instance schema version is not supported.', 409),
+      );
+    }
+    const appVersion = input.appVersion.trim();
+    if (!appVersion || (input.status !== 'ONLINE' && input.status !== 'DEGRADED')) {
+      return this.denyApplicationInstance(
+        actor, 'APPLICATION_INSTANCE_HEARTBEAT_DENIED', instanceId,
+        new GovernanceError('validation_failed', 'Application version and ONLINE or DEGRADED status are required.'),
+      );
+    }
+    const timestamp = now();
+    const updated: ApplicationInstance = {
+      ...existing, appVersion, schemaVersion: input.schemaVersion, status: input.status,
+      ...(input.configurationVersion !== undefined
+        ? { configurationVersion: input.configurationVersion.trim() }
+        : {}),
+      ...(input.entitlementVersion !== undefined
+        ? { entitlementVersion: input.entitlementVersion.trim() }
+        : {}),
+      ...(input.lastSuccessfulSyncAt !== undefined
+        ? { lastSuccessfulSyncAt: input.lastSuccessfulSyncAt }
+        : {}),
+      lastHeartbeatAt: timestamp, updatedAt: timestamp,
+    };
+    this.store.saveApplicationInstance(updated);
+    this.audit(actor, 'APPLICATION_INSTANCE_HEARTBEAT', 'application_instance', updated.id, 'SUCCESS');
+    return updated;
+  }
+
+  listApplicationInstances(actor: Actor): ApplicationInstance[] {
+    requirePermission(actor.permissions, PERMISSIONS.APPLICATION_INSTANCE_READ);
+    return this.store.listApplicationInstances(actor);
   }
 
   listStaff(actor: Actor): StaffGovernanceView[] {

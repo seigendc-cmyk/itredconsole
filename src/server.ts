@@ -13,6 +13,13 @@ async function body(request: IncomingMessage): Promise<Record<string, unknown>> 
   return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown> : {};
 }
 function actor(request: IncomingMessage): Actor {
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_INSECURE_HEADER_AUTH !== 'true') {
+    throw new GovernanceError(
+      'insecure_header_auth_disabled',
+      'Development-only header authentication is disabled in production.',
+      503,
+    );
+  }
   const tenantId = request.headers['x-tenant-id'];
   const vendorId = request.headers['x-vendor-id'];
   const staffId = request.headers['x-staff-id'];
@@ -38,6 +45,39 @@ export const server = createServer(async (request, response) => {
     if (url.pathname === '/v1/staff' && request.method === 'POST') {
       const input = await body(request);
       return json(response, 201, service.createStaff(principal, { name: String(input.name || ''), email: String(input.email || '') }));
+    }
+    if (url.pathname === '/v1/application-instances/register' && request.method === 'POST') {
+      const input = await body(request);
+      return json(response, 201, service.registerApplicationInstance(principal, {
+        applicationId: String(input.applicationId || ''),
+        instanceName: String(input.instanceName || ''),
+        deviceId: String(input.deviceId || ''),
+        ...(input.branchId !== undefined ? { branchId: String(input.branchId) } : {}),
+        ...(input.terminalId !== undefined ? { terminalId: String(input.terminalId) } : {}),
+        schemaVersion: Number(input.schemaVersion),
+        appVersion: String(input.appVersion || ''),
+      }));
+    }
+    const heartbeatMatch = url.pathname.match(/^\/v1\/application-instances\/([^/]+)\/heartbeat$/);
+    if (heartbeatMatch && request.method === 'POST') {
+      const input = await body(request);
+      return json(response, 200, service.heartbeatApplicationInstance(principal, heartbeatMatch[1]!, {
+        appVersion: String(input.appVersion || ''),
+        schemaVersion: Number(input.schemaVersion),
+        status: String(input.status || '') as 'ONLINE' | 'DEGRADED',
+        ...(input.configurationVersion !== undefined
+          ? { configurationVersion: String(input.configurationVersion) }
+          : {}),
+        ...(input.entitlementVersion !== undefined
+          ? { entitlementVersion: String(input.entitlementVersion) }
+          : {}),
+        ...(input.lastSuccessfulSyncAt !== undefined
+          ? { lastSuccessfulSyncAt: String(input.lastSuccessfulSyncAt) }
+          : {}),
+      }));
+    }
+    if (url.pathname === '/v1/application-instances' && request.method === 'GET') {
+      return json(response, 200, service.listApplicationInstances(principal));
     }
     const resetMatch = url.pathname.match(/^\/v1\/staff\/([^/]+)\/access-code\/reset$/);
     if (resetMatch && request.method === 'POST') {
